@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import BoardArt from "./components/BoardArt.vue";
+import { useConsole } from "./useConsole";
 import KconfigEditor from "./components/KconfigEditor.vue";
 import EspressifWebview from "./components/EspressifWebview.vue";
 import ExtensionFeatureCenter from "./components/ExtensionFeatureCenter.vue";
@@ -9,7 +11,15 @@ import "@vscode/codicons/dist/codicon.css";
 import "./kconfig.css";
 
 type RegistryActionResult = { status: "started" | "completed" | "cancelled" | "error"; message: string };
-type LogTone = "plain" | "error" | "warning" | "success" | "command" | "progress" | "info";
+const {
+  activeLog, activeMonitorPort, timestamps, filter, lines, page, logElement, autoFollowLog, historyPorts,
+  appendTask, appendSerial, clearCurrentLog, resetLogs, exportLog, handleLogScroll, resumeLogFollow, turnPage
+} = useConsole();
+const consoleFocused = ref(false);
+const refreshing = ref(false);
+const launching = ref(false);
+const pendingMonitor = ref(false);
+const locked = computed(() => projectContextSwitching.value || taskRunning.value || launching.value || refreshing.value || pendingMonitor.value);
 
 const setups = ref<IdfSetup[]>([]);
 const selectedIdfPath = ref("");
@@ -35,23 +45,15 @@ const capabilities = ref<ToolCapabilities>({ git: "", openocd: "", dfuUtil: "", 
 const taskRunning = ref(false);
 const taskStopping = ref(false);
 const currentTask = ref("");
-const taskLog = ref("");
 const componentLog = ref("");
 let captureComponentLog = false;
-const serialLogs = ref<Record<string, string>>({});
 const monitoredPorts = ref<string[]>([]);
-const activeMonitorPort = ref("");
-const activeLog = ref<"task" | "serial">("task");
 const monitorRunning = computed(() => monitoredPorts.value.length > 0);
-const serialLogPorts = computed(() => [...new Set([...monitoredPorts.value, ...Object.keys(serialLogs.value)])]);
+const serialLogPorts = computed(() => [...new Set([...monitoredPorts.value, ...historyPorts.value])]);
 const serialInput = ref("");
 const serialMode = ref<"text" | "hex">("text");
-const timestamps = ref(true);
-const serialFilter = ref("");
 const status = ref("正在初始化…");
 const errorMessage = ref("");
-const logElement = ref<HTMLElement | null>(null);
-const autoFollowLog = ref(true);
 const workflowQueue = ref<TaskRequest["action"][]>([]);
 let completionWorkflow: "none" | "build-flash-monitor" = "none";
 const activeWorkspace = ref<"workbench" | "registry">("workbench");
@@ -124,7 +126,7 @@ const kconfigRuntimeKey = computed(() => [projectPath.value, selectedIdfPath.val
 const currentProjectName = computed(() => projectPath.value.split(/[\\/]/).filter(Boolean).at(-1) || "未打开工程");
 const dfuTargetSupported = computed(() => /^(esp32s2|esp32s3|esp32p4)$/i.test(target.value));
 const flashReady = computed(() => {
-  if (!ready.value || taskRunning.value) return false;
+  if (!ready.value || locked.value) return false;
   if (flashMethod.value === "UART") return Boolean(flashPort.value);
   if (flashMethod.value === "JTAG") return Boolean(capabilities.value.openocd && openOcdConfig.value.trim() && jtagSerial.value);
   return Boolean(dfuTargetSupported.value && capabilities.value.dfuUtil);
@@ -135,30 +137,6 @@ const flashSummary = computed(() => {
   return dfuTargetSupported.value ? (capabilities.value.dfuUtil ? "USB DFU 已就绪" : "缺少 dfu-util") : "当前芯片不支持 DFU";
 });
 const selectedJtagDevice = computed(() => jtagDevices.value.find((device) => device.serial === jtagSerial.value));
-const ansiEscapePattern = /\x1B(?:[@-_]|\[[0-?]*[ -/]*[@-~])/g;
-function cleanLogText(text: string) {
-  return text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").replace(ansiEscapePattern, "").replace(/\x08/g, "");
-}
-function classifyLogLine(line: string): LogTone {
-  const text = line.trim();
-  if (!text) return "plain";
-  const hasZeroErrors = /\b0\s+errors?\b/i.test(text);
-  if (!hasZeroErrors && (/\b(error|fatal|failed|failure|exception)\b/i.test(text)
-    || /(undefined reference|ninja: build stopped|traceback|guru meditation|panic(?:'ed)?|abort\(\)|no such file or directory|cannot find|could not open)/i.test(text)
-    || /\[(失败|错误)\]|任务失败|执行失败|编译失败|烧录失败/i.test(text))) return "error";
-  if (/\b(warning|warn|deprecated)\b|\bcould not find\b|\bnot found\b|\[警告\]|警告/i.test(text)) return "warning";
-  if (/\[(成功|完成)\]|\b(success(?:ful(?:ly)?)?|completed?)\b|project (?:build|operation) complete|hash of data verified|hard resetting|任务执行成功/i.test(text)) return "success";
-  if (/^(?:\$|>\s|\[开始\])|\bexecuting action:|\brunning ninja\b|\bexecuting ["']?(?:cmake|ninja)|\bidf\.py\b/i.test(text)) return "command";
-  if (/^\[\s*\d+\s*\/\s*\d+\]|^\[\s*\d+%\]|^--\s|\bperforming (?:build|configure|install) step\b/i.test(text)) return "progress";
-  if (/\[(信息|TX(?: HEX)?)\]|\b(info|note):/i.test(text)) return "info";
-  return "plain";
-}
-const filteredSerialLog = computed(() => {
-  const normalized = cleanLogText(serialLogs.value[activeMonitorPort.value] || "");
-  return !serialFilter.value ? normalized : normalized.split("\n").filter((line) => line.toLowerCase().includes(serialFilter.value.toLowerCase())).join("\n");
-});
-const visibleLog = computed(() => activeLog.value === "task" ? taskLog.value : filteredSerialLog.value);
-const visibleLogLines = computed(() => cleanLogText(visibleLog.value || "等待任务或串口数据…").split("\n").map((text) => ({ text: text || " ", tone: classifyLogLine(text) })));
 const filteredSdkEntries = computed(() => {
   const query = sdkFilter.value.trim().toLowerCase();
   return (query ? sdkEntries.value.filter((entry) => `${entry.key} ${entry.value}`.toLowerCase().includes(query)) : sdkEntries.value).slice(0, 500);
@@ -232,24 +210,25 @@ const updateSidebarLabel = computed(() => {
 });
 let dialogReturnFocus: HTMLElement | null = null;
 
-function appendTask(text: string) { taskLog.value += text; scrollLog(); }
-function appendSerial(port: string, text: string) {
-  if (!port) return;
-  if (!activeMonitorPort.value) activeMonitorPort.value = port;
-  const prefix = timestamps.value ? `[${new Date().toLocaleTimeString("zh-CN", { hour12: false })}] ` : "";
-  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  serialLogs.value = { ...serialLogs.value, [port]: `${serialLogs.value[port] || ""}${normalized.split("\n").map((line, index, all) => line.length > 0 || index < all.length - 1 ? `${prefix}${line}` : "").join("\n")}` };
-  if (/Guru Meditation Error|panic'ed|Backtrace:|abort\(\)/i.test(text)) serialLogs.value = { ...serialLogs.value, [port]: `${serialLogs.value[port]}\n[警告] 检测到程序崩溃信息，请保留此段日志用于地址解析。\n` };
-  scrollLog();
-}
-
 function isMonitoring(port: string) { return Boolean(port) && monitoredPorts.value.includes(port); }
-function scrollLog() { if (autoFollowLog.value) void nextTick(() => { if (logElement.value) logElement.value.scrollTop = logElement.value.scrollHeight; }); }
-function handleLogScroll() { const el = logElement.value; if (el) autoFollowLog.value = el.scrollHeight - el.scrollTop - el.clientHeight <= 24; }
-function handleLogWheel(event: WheelEvent) { const el = logElement.value; if (el) { el.scrollTop += event.deltaY; handleLogScroll(); } }
 function handleGlobalKeydown(event: KeyboardEvent) {
-  if (!(event.ctrlKey || event.metaKey) || event.altKey || event.key.toLowerCase() !== "a") return;
-  if (document.querySelector(".modal-backdrop .modal")) return;
+  if (dialogVisible.value || updateCardOpen.value || event.isComposing) return;
+  if (event.key === "Escape") consoleFocused.value = false;
+  if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+  if (event.key.toLowerCase() === "o") {
+    event.preventDefault();
+    if (!locked.value && !event.repeat) void openProject();
+    return;
+  }
+  if (event.shiftKey && event.key.toLowerCase() === "b") {
+    event.preventDefault();
+    if (ready.value && !locked.value && !event.repeat) {
+      showWorkbench("task");
+      void runTask("build");
+    }
+    return;
+  }
+  if (event.key.toLowerCase() !== "a") return;
   const target = event.target;
   if (target instanceof Element && target.closest("input, textarea, select, [contenteditable='true']")) return;
   const terminal = logElement.value;
@@ -262,8 +241,7 @@ function handleGlobalKeydown(event: KeyboardEvent) {
   selection?.removeAllRanges();
   selection?.addRange(range);
 }
-function selectLog(tab: "task" | "serial") { activeLog.value = tab; autoFollowLog.value = true; scrollLog(); }
-function resumeLogFollow() { autoFollowLog.value = true; scrollLog(); }
+function selectLog(tab: "task" | "serial") { activeLog.value = tab; resumeLogFollow(); }
 function formatError(error: unknown) {
   const raw = error instanceof Error ? error.message : String(error);
   return raw.replace(/^Error invoking remote method '[^']+':\s*/i, "").replace(/^Error:\s*/i, "");
@@ -425,16 +403,15 @@ function resetProjectSessionState() {
   taskRunning.value = false;
   taskStopping.value = false;
   currentTask.value = "";
-  taskLog.value = "";
+  resetLogs();
+  consoleFocused.value = false;
   componentLog.value = "";
   captureComponentLog = false;
-  serialLogs.value = {};
   monitoredPorts.value = [];
   activeMonitorPort.value = "";
   activeLog.value = "task";
   activeWorkspace.value = "workbench";
   serialInput.value = "";
-  serialFilter.value = "";
   autoFollowLog.value = true;
   errorMessage.value = "";
   advancedVisible.value = false;
@@ -475,7 +452,9 @@ async function refreshTargetsForSelection(idfPath: string) {
     targets.value = [];
     return;
   }
-  targets.value = await window.idfApi.getTargets(idfPath);
+  const nextTargets = await window.idfApi.getTargets(idfPath);
+  if (selectedIdfPath.value !== idfPath) return;
+  targets.value = nextTargets;
   if (!targets.value.some((item) => item.target === target.value)) target.value = targets.value[0]?.target || "";
 }
 
@@ -587,12 +566,25 @@ async function persist() {
   });
   await settingsPersistTail;
 }
+async function refreshDevices() {
+  if (locked.value) return;
+  refreshing.value = true;
+  try {
+    await refreshIdf();
+    await Promise.all([refreshPorts(), refreshJtagDevices(), refreshCapabilities()]);
+    syncJtagDeviceToPort();
+  } catch (error) { showError(error); }
+  finally { refreshing.value = false; }
+}
+
 async function refreshPorts() {
   try {
     ports.value = await window.idfApi.getPorts();
     const available = new Set(ports.value.map((port) => port.path));
-    if (!available.has(flashPort.value)) flashPort.value = ports.value[0]?.path || "";
-    if (!available.has(monitorPort.value)) monitorPort.value = ports.value[0]?.path || "";
+    // Do not silently redirect a saved port to a different board.
+    const onlyPort = ports.value.length === 1 ? ports.value[0].path : "";
+    if (!available.has(flashPort.value)) flashPort.value = flashPort.value ? "" : onlyPort;
+    if (!available.has(monitorPort.value)) monitorPort.value = monitorPort.value ? "" : onlyPort;
     status.value = `发现 ${ports.value.length} 个串口`;
   } catch (error) { showError(error); }
 }
@@ -603,17 +595,23 @@ async function refreshJtagDevices() {
   } catch (error) { showError(error); }
 }
 function syncJtagDeviceToPort() {
-  const bindingPort = flashPort.value || monitorPort.value;
-  const matchingDevice = jtagDevices.value.find((device) => device.port === bindingPort);
+  const bindingPort = flashPort.value;
+  const matchingDevice = bindingPort && jtagDevices.value.find((device) => device.port === bindingPort);
   if (matchingDevice) {
     jtagSerial.value = matchingDevice.serial;
-  } else if (!jtagDevices.value.some((device) => device.serial === jtagSerial.value)) {
-    jtagSerial.value = jtagDevices.value.length === 1 ? jtagDevices.value[0].serial : "";
+  } else {
+    const only = jtagDevices.value.length === 1 ? jtagDevices.value[0] : undefined;
+    jtagSerial.value = only && !bindingPort && !only.port ? only.serial : "";
   }
 }
 async function refreshCapabilities() {
   if (!selectedIdfPath.value) return;
-  try { capabilities.value = await window.idfApi.getCapabilities(selectedIdfPath.value, target.value); } catch (error) { showError(error); }
+  const idf = selectedIdfPath.value;
+  const chip = target.value;
+  try {
+    const result = await window.idfApi.getCapabilities(idf, chip);
+    if (idf === selectedIdfPath.value && chip === target.value) capabilities.value = result;
+  } catch (error) { showError(error); }
 }
 
 async function synchronizeAfterTargetChange(succeeded: boolean) {
@@ -650,23 +648,27 @@ async function runTask(action: TaskRequest["action"], custom = "") {
   if (action === "flash" && flashMethod.value === "DFU" && !dfuTargetSupported.value) { showError("DFU 烧录支持 ESP32-S2、ESP32-S3 和 ESP32-P4"); return false; }
   if (action === "flash" && flashMethod.value === "DFU" && !capabilities.value.dfuUtil) { showError("当前环境缺少 dfu-util，无法使用 DFU 烧录"); return false; }
   if (action === "set-target" && !window.confirm("设置目标芯片会清理当前配置的构建结果，并关闭旧目标的 SDK 配置会话，是否继续？")) return false;
+  if (locked.value) return false;
+  launching.value = true;
   try {
-    const usesFlashPort = action === "erase" || ["flash", "app-flash", "bootloader-flash", "partition-table-flash", "encrypted-flash"].includes(action) && flashMethod.value === "UART";
+    const usesFlashPort = ["erase", "app-flash", "bootloader-flash", "partition-table-flash", "encrypted-flash"].includes(action) || (action === "flash" && flashMethod.value === "UART");
     if (usesFlashPort && isMonitoring(flashPort.value)) {
       await stopMonitorPort(flashPort.value);
     }
     activeLog.value = "task";
-    autoFollowLog.value = true;
+    resumeLogFollow();
     appendTask(`\n[开始] 执行：${action}${activeProfile.value !== "default" ? ` [${activeProfile.value}]` : ""}\n`);
     await window.idfApi.runTask({
       action, projectPath: projectPath.value, idfPath: selectedIdfPath.value, port: flashPort.value, target: target.value,
       baud: flashBaud.value, buildDir: buildDir.value, flashMethod: flashMethod.value, openOcdConfig: openOcdConfig.value, jtagSerial: jtagSerial.value, customCommand: custom
     });
-    await persist();
-    return true;
   } catch (error) { resetWorkflow(); showError(error); return false; }
+  finally { launching.value = false; }
+  try { await persist(); } catch (error) { showError(error); }
+  return true;
 }
 async function runBuildFlashMonitor() {
+  if (locked.value) return;
   if (!monitorPort.value) return showError("请先选择监视端口");
   completionWorkflow = "build-flash-monitor";
   workflowQueue.value = ["flash"];
@@ -702,19 +704,28 @@ async function cancelTask() {
     showError(error);
   }
 }
-async function toggleMonitor() {
-  if (!monitorPort.value) return showError("请先选择监视端口");
+const consolePort = computed(() => activeMonitorPort.value || monitorPort.value);
+async function startMonitoring(port: string) {
+  const generation = projectGeneration;
+  const started = await window.idfApi.startMonitor(port, monitorBaud.value);
+  if (generation !== projectGeneration) return;
+  if (!started) throw new Error("串口监视器未能启动");
+  if (!isMonitoring(port)) monitoredPorts.value.push(port);
+  activeMonitorPort.value = port;
+  activeLog.value = "serial";
+  resumeLogFollow();
+}
+
+async function toggleMonitor(port = monitorPort.value) {
+  if (!port) return showError("请先选择监视端口");
+  if (locked.value) return;
+  pendingMonitor.value = true;
   try {
-    if (isMonitoring(monitorPort.value)) {
-      await stopMonitorPort(monitorPort.value);
-    } else {
-      await window.idfApi.startMonitor(monitorPort.value, monitorBaud.value);
-      monitoredPorts.value = [...new Set([...monitoredPorts.value, monitorPort.value])];
-      activeMonitorPort.value = monitorPort.value;
-      activeLog.value = "serial";
-    }
+    if (isMonitoring(port)) await stopMonitorPort(port);
+    else await startMonitoring(port);
     await persist();
   } catch (error) { showError(error); }
+  finally { pendingMonitor.value = false; }
 }
 async function stopMonitorPort(port: string) {
   await window.idfApi.stopMonitor(port);
@@ -722,17 +733,22 @@ async function stopMonitorPort(port: string) {
   appendSerial(port, "[信息] 串口监视已停止，历史数据保留在此处。\n");
   if (!activeMonitorPort.value) activeMonitorPort.value = port;
 }
-function clearCurrentLog() {
-  if (activeLog.value === "task") taskLog.value = "";
-  else if (activeMonitorPort.value) serialLogs.value = { ...serialLogs.value, [activeMonitorPort.value]: "" };
-}
 function clearComponentLog() { componentLog.value = ""; }
 async function sendSerial() {
   if (!serialInput.value) return;
   if (!activeMonitorPort.value || !isMonitoring(activeMonitorPort.value)) return showError("请先启动要发送数据的串口监视");
-  try { await window.idfApi.writeSerial(activeMonitorPort.value, serialInput.value, serialMode.value); appendSerial(activeMonitorPort.value, `${serialMode.value === "hex" ? "[TX HEX]" : "[TX]"} ${serialInput.value}\n`); serialInput.value = ""; } catch (error) { showError(error); }
+  const port = activeMonitorPort.value;
+  const data = serialInput.value;
+  const mode = serialMode.value;
+  const generation = projectGeneration;
+  try {
+    await window.idfApi.writeSerial(port, data, mode);
+    if (generation !== projectGeneration) return;
+    appendSerial(port, `${mode === "hex" ? "[TX HEX]" : "[TX]"} ${data}\n`);
+    if (port === activeMonitorPort.value && data === serialInput.value) serialInput.value = "";
+  } catch (error) { showError(error); }
 }
-async function saveCurrentLog() { try { await window.idfApi.saveLog(cleanLogText(visibleLog.value)); } catch (error) { showError(error); } }
+async function saveCurrentLog() { try { await window.idfApi.saveLog(exportLog()); } catch (error) { showError(error); } }
 
 function showWorkbench(tab: "task" | "serial" = "task") {
   activeWorkspace.value = "workbench";
@@ -1334,6 +1350,7 @@ onMounted(async () => {
     if (captureComponentLog) componentLog.value += text;
   });
   removeTaskState = window.idfApi.onTaskState(async ({ running, code, action }) => {
+    launching.value = false;
     taskRunning.value = running;
     taskStopping.value = false;
     currentTask.value = running ? action || "任务" : "";
@@ -1380,16 +1397,12 @@ onMounted(async () => {
       } else if (action === "flash" && completedWorkflow === "build-flash-monitor") {
         try {
           if (!monitorPort.value) throw new Error("完整工作流需要先选择监视端口");
-          const started = await window.idfApi.startMonitor(monitorPort.value, monitorBaud.value);
-          if (!started) throw new Error("串口监视器未能启动");
-          monitoredPorts.value = [...new Set([...monitoredPorts.value, monitorPort.value])];
-          activeMonitorPort.value = monitorPort.value;
-          activeLog.value = "serial";
+          await startMonitoring(monitorPort.value);
           await playCompletionSound();
         } catch (error) { showError(error); }
       } else if (action === "flash") {
         if (autoMonitor.value && monitorPort.value) {
-          try { await window.idfApi.startMonitor(monitorPort.value, monitorBaud.value); monitoredPorts.value = [...new Set([...monitoredPorts.value, monitorPort.value])]; activeMonitorPort.value = monitorPort.value; activeLog.value = "serial"; } catch (error) { showError(error); }
+          try { await startMonitoring(monitorPort.value); } catch (error) { showError(error); }
         }
         await playCompletionSound();
       }
@@ -1489,125 +1502,181 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="app-frame">
+  <div class="app-frame" :class="{ focused: consoleFocused && activeWorkspace === 'workbench' }">
     <header class="topbar">
-          <div class="brand"><div class="brand-mark">IDF</div><div class="brand-copy"><h1>ESP-IDF 工具箱</h1><p>工程与设备工作台 <small class="app-version">{{ updateState.currentVersion ? `v${updateState.currentVersion}` : '' }}</small></p></div></div>
-      <div class="breadcrumbs"><span>当前工程</span><i class="codicon codicon-chevron-right" /><strong>{{ currentProjectName }}</strong><span>/</span><b>{{ activeWorkspace === 'registry' ? '组件注册表' : '工作台' }}</b></div>
-      <div class="top-actions"><div class="top-status"><i :class="['codicon', ready ? 'codicon-pass-filled' : 'codicon-warning']" /><span>{{ status }}</span></div><button class="top-icon-button" aria-label="高级工具" title="高级工具" @click="advancedVisible = true"><i class="codicon codicon-tools" /></button></div>
+      <h1><img src="../build/icon.png" alt="" />ESP-IDF 工具箱</h1>
+      <div class="breadcrumbs">
+        <i class="codicon codicon-folder-opened" />
+        <strong :title="projectPath">{{ currentProjectName }}</strong>
+        <i class="codicon codicon-chevron-right" />
+        {{ activeWorkspace === 'registry' ? '组件注册表' : activeLog === 'task' ? '工作台' : '串口监视' }}
+      </div>
+      <div class="top-actions">
+        <button title="新建工程" :disabled="locked" @click="showCreateProject"><i class="codicon codicon-add" />新建工程</button>
+        <button title="打开工程 (Ctrl+O)" :disabled="locked" @click="openProject"><i class="codicon codicon-folder-opened" />打开工程</button>
+        <button :disabled="!selectedSetup?.valid" @click="openIdfTerminal"><i class="codicon codicon-terminal" />IDF 终端</button>
+      </div>
     </header>
 
     <main class="app-shell">
       <aside class="project-sidebar" aria-label="工程导航">
-        <p class="section-kicker">Project</p>
-        <button class="project-switch" :disabled="projectContextSwitching || taskRunning" @click="openProject">
-          <i class="codicon codicon-folder-opened" />
-          <span><strong>{{ currentProjectName }}</strong><small :title="projectPath">{{ projectPath || '点击打开 ESP-IDF 工程' }}</small></span>
-          <i class="codicon codicon-chevron-down" />
-        </button>
-        <div class="profile-control"><select v-model="activeProfile" aria-label="工程配置"><option v-for="name in profiles" :key="name" :value="name">{{ name }} · {{ name === 'default' ? 'build' : `build-${name}` }}</option></select><button aria-label="添加工程配置" title="添加工程配置" @click="addProfile"><i class="codicon codicon-add" /></button><button :disabled="activeProfile === 'default'" aria-label="删除工程配置" title="删除工程配置" @click="removeProfile"><i class="codicon codicon-remove" /></button></div>
-
-        <p class="section-kicker navigation-kicker">Workspace</p>
+        <p class="section-kicker">开发</p>
         <nav class="nav-list">
-          <button :class="['nav-item', { active: activeWorkspace === 'workbench' && activeLog === 'task' }]" :aria-current="activeWorkspace === 'workbench' && activeLog === 'task' ? 'page' : undefined" @click="showWorkbench('task')"><i class="codicon codicon-home" /><span>工作台</span><i class="codicon codicon-chevron-right" /></button>
-          <button class="nav-item" :disabled="!ready" @click="openSdkEditor"><i class="codicon codicon-settings-gear" /><span>SDK 配置</span><i class="codicon codicon-chevron-right" /></button>
-          <button class="nav-item" :disabled="!ready" @click="openMenuconfig"><i class="codicon codicon-terminal" /><span>menuconfig</span><i class="codicon codicon-chevron-right" /></button>
-          <button class="nav-item" :disabled="!ready" @click="openCsvTool('partition')"><i class="codicon codicon-list-tree" /><span>分区表编辑器</span><i class="codicon codicon-chevron-right" /></button>
-          <button :class="['nav-item', { active: activeWorkspace === 'registry' }]" :aria-current="activeWorkspace === 'registry' ? 'page' : undefined" @click="activeWorkspace = 'registry'"><i class="codicon codicon-package" /><span>组件注册表</span><i class="codicon codicon-chevron-right" /></button>
-          <button :class="['nav-item', { active: activeWorkspace === 'workbench' && activeLog === 'serial' }]" :aria-current="activeWorkspace === 'workbench' && activeLog === 'serial' ? 'page' : undefined" @click="showWorkbench('serial')"><i class="codicon codicon-plug" /><span>串口监视</span><i class="codicon codicon-chevron-right" /></button>
-          <button class="nav-item" @click="advancedVisible = true"><i class="codicon codicon-tools" /><span>高级工具</span><i class="codicon codicon-chevron-right" /></button>
+          <button :class="['nav-item', { active: activeWorkspace === 'workbench' && activeLog === 'task' }]" :aria-current="activeWorkspace === 'workbench' && activeLog === 'task' ? 'page' : undefined" @click="showWorkbench('task')"><i class="codicon codicon-home" /><span>工作台</span></button>
+          <button :class="['nav-item', { active: activeWorkspace === 'workbench' && activeLog === 'serial' }]" :aria-current="activeWorkspace === 'workbench' && activeLog === 'serial' ? 'page' : undefined" @click="showWorkbench('serial')"><i class="codicon codicon-plug" /><span>串口监视</span></button>
+          <button :class="['nav-item', { active: activeWorkspace === 'registry' }]" :aria-current="activeWorkspace === 'registry' ? 'page' : undefined" @click="activeWorkspace = 'registry'"><i class="codicon codicon-package" /><span>组件注册表</span></button>
         </nav>
+        <p class="section-kicker">工程工具</p>
+        <nav class="nav-list">
+          <button class="nav-item" :disabled="!ready || locked" @click="openSdkEditor"><i class="codicon codicon-settings-gear" /><span>SDK 配置</span></button>
+          <button class="nav-item" :disabled="!ready || locked" @click="openMenuconfig"><i class="codicon codicon-terminal" /><span>menuconfig</span></button>
+          <button class="nav-item" :disabled="!ready || locked" @click="openCsvTool('partition')"><i class="codicon codicon-list-tree" /><span>分区表编辑器</span></button>
+          <button class="nav-item" :disabled="!ready || locked" @click="openSizeAnalysis"><i class="codicon codicon-graph" />固件分析</button>
+          <button class="nav-item" @click="advancedVisible = true"><i class="codicon codicon-tools" />高级工具</button>
+        </nav>
+        <div class="sidebar-bottom">
+          <p class="section-kicker">构建配置</p>
+        <div class="profile-control"><select :disabled="locked" v-model="activeProfile" :title="buildDir" aria-label="工程配置"><option v-for="name in profiles" :key="name" :value="name">{{ name }}</option></select><button :disabled="locked" aria-label="添加工程配置" title="添加工程配置" @click="addProfile"><i class="codicon codicon-add" /></button><button :disabled="locked || activeProfile === 'default'" aria-label="删除工程配置" title="删除工程配置" @click="removeProfile"><i class="codicon codicon-remove" /></button></div>
         <button :class="['sidebar-update', `phase-${updateState.phase}`]" :title="updateSidebarLabel" @click="openUpdateCenter">
           <i :class="['codicon', updateState.phase === 'error' ? 'codicon-error' : updateState.phase === 'downloaded' ? 'codicon-pass-filled' : 'codicon-cloud-download']" />
           <span><strong>软件更新</strong><small>{{ updateSidebarLabel }}</small></span>
           <b v-if="updateState.phase === 'downloading'">{{ Math.round(updateState.percent || 0) }}%</b>
           <i v-else class="codicon codicon-chevron-right" />
         </button>
-        <div class="sidebar-actions"><button :disabled="projectContextSwitching || taskRunning" @click="showCreateProject"><i class="codicon codicon-new-folder" />新建工程</button></div>
-        <div class="sidebar-note"><strong>ESP-IDF {{ selectedSetup ? `v${selectedSetup.version}` : '未选择' }}</strong><span>{{ target.toUpperCase() }} · {{ buildDir }}</span><span>{{ projectPath ? '配置仅属于当前工程' : '等待打开工程' }}</span></div>
+        </div>
       </aside>
 
       <section class="center-stage">
-        <section class="workflow-panel" aria-labelledby="workflow-title">
-          <div class="workflow-heading">
-            <div><h2 id="workflow-title">工程工作流</h2><p>常用操作保持在同一条路径内，运行结果集中显示</p></div>
-            <div class="flash-method-control">
-              <span>烧录方式</span>
-              <div class="flash-method-tabs" role="group" aria-label="选择烧录方式">
-                <button v-for="method in (['UART', 'JTAG', 'DFU'] as const)" :key="method" :class="{ active: flashMethod === method }" :aria-pressed="flashMethod === method" :disabled="method === 'DFU' && !dfuTargetSupported" @click="chooseFlashMethod(method)">{{ method }}</button>
+        <section v-if="activeWorkspace === 'workbench'" class="workflow-panel" aria-labelledby="workflow-title">
+          <div class="project-summary">
+            <BoardArt :target="target" />
+            <div class="project-copy">
+              <span class="readiness" :class="{ ok: selectedSetup?.valid }"><i />{{ locked ? (currentTask || '正在加载') : !selectedSetup?.valid ? '待配置环境' : ready ? '工程就绪' : '环境就绪' }}</span>
+              <h2 id="workflow-title" :title="projectPath">{{ projectPath ? currentProjectName : '开始 ESP-IDF 开发' }}</h2>
+              <p v-if="projectPath" :title="projectPath">{{ projectPath }}</p>
+              <p v-else>{{ selectedSetup?.valid ? '打开已有工程，或从官方示例新建工程。' : '选择 ESP-IDF 安装目录，配置开发环境。' }}</p>
+              <div class="project-links">
+                <button v-if="!selectedSetup?.valid" class="primary" :disabled="locked" @click="chooseIdf"><i class="codicon codicon-folder-opened" />选择安装目录</button>
+                <template v-else-if="!projectPath">
+                  <button class="primary" :disabled="locked" @click="openProject">打开工程</button>
+                  <button :disabled="locked" @click="showCreateProject">新建工程</button>
+                </template>
+                <template v-else>
+                  <span><i class="codicon codicon-chip" />{{ target.toUpperCase() }}</span>
+                  <span><i class="codicon codicon-folder" />{{ buildDir }}</span>
+                  <span :title="flashSummary"><i class="codicon codicon-plug" />{{ flashMethod }} · {{ flashSummary }}</span>
+                </template>
               </div>
-              <small>{{ flashSummary }}</small>
             </div>
           </div>
+
           <div class="command-strip" aria-label="工程命令">
-            <button class="command" title="构建工程（CMake + Ninja）" :disabled="!ready || taskRunning" @click="showWorkbench('task'); runTask('build')"><i class="codicon codicon-tools" /><span><strong>构建</strong><small>CMake + Ninja</small></span></button>
-            <button class="command" title="彻底清除当前配置的构建目录" :disabled="!ready || taskRunning" @click="showWorkbench('task'); runTask('fullclean')"><i class="codicon codicon-clear-all" /><span><strong>清除构建</strong><small>删除 build 缓存</small></span></button>
-            <button class="command danger-command" title="擦除所选端口上芯片的全部 Flash 数据" :disabled="!ready || taskRunning || !flashPort" @click="eraseFlash"><i class="codicon codicon-trash" /><span><strong>擦除 Flash</strong><small>{{ flashPort || '未选端口' }} · 清空芯片数据</small></span></button>
-            <button class="command amber" :title="`烧录工程（${flashMethod} · ${flashSummary}）`" :disabled="!flashReady" @click="showWorkbench('task'); runTask('flash')"><i class="codicon codicon-zap" /><span><strong>烧录</strong><small>{{ flashMethod }} · {{ flashSummary }}</small></span></button>
-            <button class="command" :title="`${isMonitoring(monitorPort) ? '停止' : '启动'}串口监视（${monitorPort || '未选端口'} · ${monitorBaud}）`" :disabled="!monitorPort" @click="showWorkbench('serial'); toggleMonitor()"><i class="codicon codicon-plug" /><span><strong>{{ isMonitoring(monitorPort) ? '停止监视' : '监视' }}</strong><small>{{ monitorPort || '未选端口' }} · {{ monitorBaud }}</small></span></button>
-            <button class="command primary-command" :title="monitorPort ? '构建、烧录并启动串口监视' : '请先选择监视端口'" :disabled="!flashReady || !monitorPort" @click="showWorkbench('task'); runBuildFlashMonitor()"><i class="codicon codicon-play-circle" /><span><strong>构建 · 烧录 · 监视</strong><small>完整工作流</small></span></button>
-            <button class="command" title="打开字符配置终端 menuconfig" :disabled="!ready || taskRunning" @click="openMenuconfig"><i class="codicon codicon-terminal" /><span><strong>menuconfig</strong><small>字符配置</small></span></button>
-            <button class="command" title="打开图形 SDK 配置编辑器" :disabled="!ready || taskRunning" @click="openSdkEditor"><i class="codicon codicon-settings-gear" /><span><strong>SDK 配置</strong><small>图形配置</small></span></button>
+            <button class="primary" :disabled="!ready || locked" title="构建工程 (Ctrl+Shift+B)" @click="showWorkbench('task'); runTask('build')"><i class="codicon codicon-tools" />构建</button>
+            <button :disabled="!flashReady" :title="flashSummary" @click="showWorkbench('task'); runTask('flash')"><i class="codicon codicon-zap" />烧录</button>
+            <button :disabled="!monitorPort || locked" :title="monitorPort" @click="showWorkbench('serial'); toggleMonitor()"><i class="codicon codicon-plug" />{{ isMonitoring(monitorPort) ? '停止监视' : '监视' }}</button>
+            <button :disabled="!flashReady || !monitorPort" title="构建、烧录并启动监视" @click="showWorkbench('task'); runBuildFlashMonitor()"><i class="codicon codicon-run-all" />构建 · 烧录 · 监视</button>
+            <button class="clean" :disabled="!ready || locked" title="清除当前配置的构建缓存" @click="showWorkbench('task'); runTask('fullclean')"><i class="codicon codicon-clear-all" />清理</button>
+            <button class="erase" :disabled="!ready || locked || !flashPort" title="擦除所选端口上芯片的全部 Flash 数据" @click="eraseFlash"><i class="codicon codicon-trash" />擦除 Flash</button>
           </div>
         </section>
 
-        <div v-if="activeWorkspace === 'workbench'" :class="['console-panel', { 'has-monitor-sessions': activeLog === 'serial' && serialLogPorts.length > 0 }]">
+        <div v-if="activeWorkspace === 'workbench'" class="console-panel">
           <div class="console-toolbar">
-            <button v-if="taskRunning || taskStopping" class="task-stop-button" :disabled="taskStopping" @click="cancelTask"><i class="codicon codicon-debug-stop" />{{ taskStopping ? '正在停止…' : `停止当前任务${currentTask ? `：${currentTask}` : ''}` }}</button>
-            <div class="tabs" role="tablist" aria-label="输出视图"><button role="tab" :aria-selected="activeLog === 'task'" :class="{ active: activeLog === 'task' }" @click="selectLog('task')">任务输出</button><button role="tab" :aria-selected="activeLog === 'serial'" :class="{ active: activeLog === 'serial' }" @click="selectLog('serial')">串口监视器 <span :class="['mini-dot', { online: monitorRunning }]" /></button></div>
-            <div class="console-actions"><div v-if="activeLog === 'task'" class="log-legend" aria-label="日志颜色说明"><span class="error"><i />错误</span><span class="warning"><i />警告</span><span class="success"><i />成功</span></div><input v-if="activeLog === 'serial'" v-model="serialFilter" class="filter" placeholder="过滤关键字" /><label v-if="activeLog === 'serial'" class="tiny-check"><input v-model="timestamps" type="checkbox" />时间戳</label><button v-if="!autoFollowLog" class="follow-button" @click="resumeLogFollow">回到底部</button><button @click="clearCurrentLog">清空</button><button @click="saveCurrentLog">保存</button><button :class="isMonitoring(monitorPort) ? 'danger' : 'monitor-button'" :disabled="!monitorPort" @click="toggleMonitor">{{ isMonitoring(monitorPort) ? '停止监视' : '启动监视' }}</button></div>
+            <div class="tabs" role="tablist" aria-label="输出视图">
+              <button role="tab" :aria-selected="activeLog === 'task'" @click="selectLog('task')"><i class="codicon codicon-terminal" />任务输出</button>
+              <button role="tab" :aria-selected="activeLog === 'serial'" @click="selectLog('serial')"><i class="codicon codicon-pulse" />串口监视<span v-if="monitorRunning" class="online-dot" /></button>
+            </div>
+            <div class="console-actions">
+              <button v-if="taskRunning || taskStopping" class="task-stop-button" :disabled="taskStopping" :title="currentTask" @click="cancelTask"><i class="codicon codicon-debug-stop" />{{ taskStopping ? '停止中' : '停止任务' }}</button>
+              <input v-model="filter" type="search" aria-label="筛选当前日志" placeholder="筛选日志" />
+              <button aria-label="清空日志" title="清空日志" @click="clearCurrentLog"><i class="codicon codicon-clear-all" /></button>
+              <button aria-label="保存日志" :title="filter ? '保存所有匹配行' : '保存完整日志'" :disabled="!page.count" @click="saveCurrentLog"><i class="codicon codicon-save" /></button>
+              <button :aria-label="consoleFocused ? '还原布局' : '放大日志'" :title="consoleFocused ? '还原布局 (Esc)' : '放大日志'" @click="consoleFocused = !consoleFocused"><i :class="['codicon', consoleFocused ? 'codicon-screen-normal' : 'codicon-screen-full']" /></button>
+            </div>
           </div>
           <div v-if="activeLog === 'serial' && serialLogPorts.length" class="monitor-session-tabs" aria-label="串口监视日志">
             <div v-for="port in serialLogPorts" :key="port" :class="['monitor-session', { active: activeMonitorPort === port, stopped: !isMonitoring(port) }]">
               <button :title="`查看 ${port} 的监视输出`" @click="activeMonitorPort = port"><i class="codicon codicon-plug" />{{ port }}</button>
-              <button v-if="isMonitoring(port)" class="monitor-session-close" :title="`停止 ${port} 的监视`" @click="stopMonitorPort(port)"><i class="codicon codicon-close" /></button>
+              <button v-if="isMonitoring(port)" class="monitor-session-close" :disabled="locked" :title="`停止 ${port} 的监视`" @click="toggleMonitor(port)"><i class="codicon codicon-close" /></button>
               <span v-else class="monitor-session-state">已停止</span>
             </div>
           </div>
-          <div class="terminal-frame"><pre ref="logElement" class="terminal" tabindex="0" :aria-label="activeLog === 'task' ? '任务输出日志' : '串口监视日志'" @scroll="handleLogScroll" @wheel.prevent.stop="handleLogWheel"><span v-for="(line, index) in visibleLogLines" :key="index" :class="['terminal-line', `log-${line.tone}`]">{{ line.text }}</span></pre></div>
-          <div v-if="activeLog === 'serial'" class="serial-send"><select v-model="serialMode"><option value="text">文本</option><option value="hex">HEX</option></select><input v-model="serialInput" :placeholder="activeMonitorPort ? (serialMode === 'hex' ? `发送到 ${activeMonitorPort}，例如：48 65 6C 6C 6F` : `发送到 ${activeMonitorPort}`) : '请先启动串口监视'" @keyup.enter="sendSerial" /><button class="primary" :disabled="!activeMonitorPort || !isMonitoring(activeMonitorPort)" @click="sendSerial">发送</button></div>
+          <div class="terminal-frame">
+            <pre ref="logElement" class="terminal" tabindex="0" :aria-label="activeLog === 'task' ? '任务输出日志' : '串口监视日志'" @scroll="handleLogScroll"><span v-for="(line, index) in lines" :key="page.offset + index" :class="['terminal-line', 'log-' + line.tone]">{{ line.text }}</span></pre>
+            <div v-if="!page.count" class="console-empty">
+              <i :class="['codicon', filter ? 'codicon-search' : activeLog === 'serial' ? 'codicon-pulse' : 'codicon-terminal']" />
+              <strong>{{ filter ? '没有匹配的日志' : activeLog === 'serial' ? '等待串口数据' : taskRunning ? '正在执行任务' : '等待任务输出' }}</strong>
+              <button v-if="filter" @click="filter = ''">清除筛选</button>
+              <p v-else-if="activeLog === 'serial'">{{ monitorPort ? monitorPort + ' · ' + monitorBaud + ' baud' : '连接开发板后，选择监视端口。' }}</p>
+              <p v-else-if="!taskRunning">{{ ready ? '构建工程' : '打开工程' }} <kbd>{{ ready ? 'Ctrl + Shift + B' : 'Ctrl + O' }}</kbd></p>
+            </div>
+          </div>
+          <div class="console-foot">
+            <span>{{ page.count ? (page.offset + 1) + '–' + (page.offset + lines.length) + ' / ' : '' }}{{ page.count }} 行</span>
+            <button v-if="page.offset" @click="turnPage(-1)">上一页</button>
+            <button v-if="page.offset + lines.length < page.count" @click="turnPage(1)">下一页</button>
+            <button v-if="!autoFollowLog" @click="resumeLogFollow">回到最新</button>
+            <label v-if="activeLog === 'serial'"><input v-model="timestamps" type="checkbox" />时间戳</label>
+            <button v-if="activeLog === 'serial'" :disabled="!consolePort || locked" @click="toggleMonitor(consolePort)">{{ isMonitoring(consolePort) ? '停止' : '监视' }} {{ consolePort }}</button>
+            <span v-else class="log-legend"><i />错误<i />警告<i />成功</span>
+          </div>
+          <div v-if="activeLog === 'serial'" class="serial-send"><select aria-label="发送格式" v-model="serialMode"><option value="text">文本</option><option value="hex">HEX</option></select><input aria-label="串口发送内容" v-model="serialInput" :placeholder="activeMonitorPort ? (serialMode === 'hex' ? `发送到 ${activeMonitorPort}，例如：48 65 6C 6C 6F` : `发送到 ${activeMonitorPort}`) : '请先启动串口监视'" @keyup.enter="sendSerial" /><button class="primary" :disabled="!activeMonitorPort || !isMonitoring(activeMonitorPort)" @click="sendSerial">发送</button></div>
         </div>
         <ComponentRegistry v-else :key="projectPath" :project-path="projectPath" :busy="taskRunning" :log="componentLog" :install-dependency="installRegistryComponent" :clear-log="clearComponentLog" />
       </section>
 
       <aside class="environment-inspector" aria-label="设备与环境">
-        <div class="inspector-heading"><h2>设备与环境</h2><button @click="refreshIdf(); refreshPorts(); refreshJtagDevices(); refreshCapabilities()">刷新</button></div>
+        <div class="inspector-heading">
+          <h2>设备与环境</h2>
+          <button :disabled="locked" @click="refreshDevices"><i :class="['codicon codicon-refresh', { 'codicon-modifier-spin': refreshing }]" />刷新</button>
+        </div>
+        <fieldset :disabled="locked">
         <section class="inspect-group">
-          <h3>Development</h3>
-          <div class="field"><label for="idf-version">ESP-IDF 版本</label><select id="idf-version" v-model="selectedIdfPath"><option value="" disabled>选择 ESP-IDF</option><option v-for="setup in setups" :key="setup.id" :value="setup.idfPath">v{{ setup.version }}{{ setup.valid ? '' : '（不完整）' }}</option></select></div>
-          <div class="field"><label>ESP-IDF 目录</label><div class="field-value path-value" :title="selectedIdfPath">{{ selectedIdfPath || '尚未选择' }}</div><small v-if="selectedSetup" class="field-hint" :title="selectedSetup.toolsPath">工具目录：{{ selectedSetup.toolsPath }}</small><small v-if="selectedSetup" class="field-hint" :title="selectedSetup.pythonPath">Python：{{ selectedSetup.pythonPath || '未找到，请重新选择安装目录并指定 IDF_TOOLS_PATH' }}</small></div>
-          <button class="inspector-action" @click="chooseIdf"><i class="codicon codicon-folder-opened" />选择其他安装目录</button>
+          <div class="field"><label for="idf-version">ESP-IDF 版本</label><div class="target-select-row"><select id="idf-version" v-model="selectedIdfPath"><option value="" disabled>选择 ESP-IDF</option><option v-for="setup in setups" :key="setup.id" :value="setup.idfPath">v{{ setup.version }}{{ setup.valid ? '' : '（不完整）' }}</option></select><button title="选择其他安装目录" aria-label="选择其他安装目录" @click="chooseIdf"><i class="codicon codicon-folder-opened" /></button></div></div>
+          <details class="paths">
+            <summary>安装路径</summary>
+            <p>{{ selectedIdfPath || '尚未选择' }}</p>
+            <p v-if="selectedSetup">工具目录 · {{ selectedSetup.toolsPath }}</p>
+            <p v-if="selectedSetup">Python · {{ selectedSetup.pythonPath || '未找到' }}</p>
+          </details>
+          <div class="field"><label for="target-chip">目标芯片</label><div class="target-select-row"><select id="target-chip" v-model="target" :disabled="!targets.length"><option v-if="!targets.length" :value="target">请先选择环境</option><option v-for="item in targets" :key="item.target" :value="item.target">{{ item.target.toUpperCase() }}{{ item.preview ? '（预览）' : '' }}</option></select><button :disabled="!ready || taskRunning" title="应用目标芯片" aria-label="应用目标芯片" @click="runTask('set-target')"><i class="codicon codicon-check" /></button></div></div>
         </section>
         <section class="inspect-group">
-          <h3>Target device</h3>
-          <div class="field"><label for="target-chip">目标芯片</label><div class="target-select-row"><select id="target-chip" v-model="target"><option v-for="item in targets" :key="item.target" :value="item.target">{{ item.target.toUpperCase() }}{{ item.preview ? '（预览）' : '' }}</option></select><button :disabled="!ready || taskRunning" title="应用目标芯片" aria-label="应用目标芯片" @click="runTask('set-target')"><i class="codicon codicon-check" /></button></div></div>
-          <div class="field"><label>当前烧录方式</label><div class="field-value flash-method-summary"><strong>{{ flashMethod }}</strong><span>{{ flashSummary }}</span></div></div>
+          <h3>烧录方式</h3>
+          <div class="flash-method-tabs" role="group" aria-label="选择烧录方式">
+            <button v-for="method in (['UART', 'JTAG', 'DFU'] as const)" :key="method" :aria-pressed="flashMethod === method" :disabled="method === 'DFU' && !dfuTargetSupported" @click="chooseFlashMethod(method)">{{ method }}</button>
+          </div>
           <template v-if="flashMethod === 'UART'">
-            <div class="field"><label for="flash-port">烧录端口</label><select id="flash-port" v-model="flashPort"><option value="">请选择</option><option v-for="item in ports" :key="item.path" :value="item.path">{{ item.path }} · {{ item.manufacturer || '未知设备' }}</option></select></div>
+            <div class="field"><label for="flash-port">烧录端口</label><select id="flash-port" v-model="flashPort" :title="ports.find(p => p.path === flashPort)?.manufacturer"><option value="">请选择</option><option v-for="item in ports" :key="item.path" :value="item.path" :title="item.manufacturer">{{ item.path }}</option></select></div>
             <div class="field"><label for="flash-baud">烧录波特率</label><select id="flash-baud" v-model="flashBaud"><option :value="115200">115200</option><option :value="460800">460800</option><option :value="921600">921600</option></select></div>
           </template>
           <template v-else-if="flashMethod === 'JTAG'">
-            <div class="field"><label for="jtag-port">绑定串口</label><div class="target-select-row"><select id="jtag-port" v-model="flashPort"><option value="">请选择这块开发板的 COM 口</option><option v-for="item in ports" :key="item.path" :value="item.path">{{ item.path }} · {{ item.manufacturer || '未知设备' }}</option></select><button title="刷新设备对应关系" aria-label="刷新设备对应关系" @click="refreshPorts(); refreshJtagDevices()"><i class="codicon codicon-refresh" /></button></div><small class="field-hint">仅用于识别对应开发板；JTAG 烧录本身不经过 COM 口</small></div>
+            <div class="field"><label for="jtag-port">绑定串口</label><div class="target-select-row"><select id="jtag-port" v-model="flashPort"><option value="">请选择这块开发板的 COM 口</option><option v-for="item in ports" :key="item.path" :value="item.path" :title="item.manufacturer">{{ item.path }}</option></select><button title="刷新设备对应关系" aria-label="刷新设备对应关系" @click="refreshPorts(); refreshJtagDevices()"><i class="codicon codicon-refresh" /></button></div><small class="field-hint">仅用于识别对应开发板；JTAG 烧录本身不经过 COM 口</small></div>
             <div class="field"><label>已自动绑定的 USB-JTAG</label><div class="field-value flash-method-summary"><strong>{{ selectedJtagDevice?.label || '未找到与该 COM 口对应的 USB-JTAG' }}</strong><span>{{ selectedJtagDevice ? '可直接烧录，无需辨认硬件号' : '请确认开发板已连接并点击刷新' }}</span></div></div>
             <div class="field"><label for="openocd-config">OpenOCD 配置</label><input id="openocd-config" v-model="openOcdConfig" placeholder="board/esp32s3-builtin.cfg" /><small class="field-hint">{{ capabilities.openocd ? 'OpenOCD 已就绪，烧录前会先构建工程' : '当前环境缺少 OpenOCD' }}</small></div>
           </template>
           <div v-else class="method-notice" :class="{ bad: !dfuTargetSupported || !capabilities.dfuUtil }"><i class="codicon codicon-usb" /><span>{{ dfuTargetSupported ? (capabilities.dfuUtil ? 'USB DFU 已就绪' : '缺少 dfu-util') : '当前芯片不支持 DFU' }}</span></div>
-          <div class="field"><label for="monitor-port">监视端口</label><select id="monitor-port" v-model="monitorPort"><option value="">请选择</option><option v-for="item in ports" :key="item.path" :value="item.path">{{ item.path }} · {{ item.manufacturer || '未知设备' }}</option></select></div>
+        </section>
+        <section class="inspect-group">
+          <h3>串口监视</h3>
+          <div class="field"><label for="monitor-port">监视端口</label><select id="monitor-port" v-model="monitorPort" :title="ports.find(p => p.path === monitorPort)?.manufacturer"><option value="">请选择</option><option v-for="item in ports" :key="item.path" :value="item.path" :title="item.manufacturer">{{ item.path }}</option></select></div>
           <div class="field"><label for="monitor-baud">监视波特率</label><select id="monitor-baud" v-model="monitorBaud"><option :value="9600">9600</option><option :value="115200">115200</option><option :value="921600">921600</option></select></div>
           <label class="check-row standalone-check"><input v-model="autoMonitor" type="checkbox" /><span>烧录成功后自动监视</span></label>
           <label class="check-row standalone-check"><input v-model="completionSound" type="checkbox" /><span>构建或烧录成功后播放提示音</span></label>
         </section>
         <section class="inspect-group">
-          <h3>Environment check</h3>
+          <h3>环境检查</h3>
           <div class="check-row"><i :class="['codicon', selectedSetup?.valid ? 'codicon-pass-filled' : 'codicon-error']" /><span>ESP-IDF / Python</span><small>{{ selectedSetup?.valid ? '可用' : '缺失' }}</small></div>
           <div class="check-row"><i :class="['codicon', ready ? 'codicon-pass-filled' : 'codicon-circle-outline']" /><span>当前工程</span><small>{{ ready ? '已载入' : '未就绪' }}</small></div>
           <div class="check-row"><i :class="['codicon', ports.length ? 'codicon-pass-filled' : 'codicon-warning']" /><span>串口设备</span><small>{{ ports.length }} 个</small></div>
           <div class="check-row"><i :class="['codicon', flashReady ? 'codicon-pass-filled' : 'codicon-warning']" /><span>烧录链路</span><small>{{ flashMethod }}</small></div>
         </section>
         <button class="inspector-action" :disabled="!selectedIdfPath" @click="runDoctor"><i class="codicon codicon-pulse" />运行完整环境诊断</button>
+        </fieldset>
       </aside>
     </main>
 
-    <footer class="statusbar"><div>ESP-IDF {{ selectedSetup ? `v${selectedSetup.version}` : '未选择' }}</div><div><span :class="{ good: ready }">{{ status }}</span> · {{ currentProjectName }}</div><div>{{ target.toUpperCase() }} · {{ flashMethod }} {{ flashMethod === 'UART' ? flashPort : '' }} · {{ flashMethod === 'UART' ? `${flashBaud} baud` : flashSummary }}</div></footer>
+    <footer class="statusbar"><div>Toolbox {{ updateState.currentVersion ? 'v' + updateState.currentVersion : '' }}</div><div role="status"><span :class="{ good: ready }">{{ taskRunning ? '执行中 · ' + currentTask : status }}</span></div><div>{{ target.toUpperCase() }} · {{ flashMethod }} · {{ flashSummary }}</div></footer>
 
     <div v-if="advancedVisible" class="modal-backdrop" @click.self="advancedVisible = false"><div class="modal modal-wide advanced-modal" role="dialog" aria-modal="true" aria-label="高级工具" tabindex="-1">
       <div class="modal-head"><div><h2>高级工具</h2><p>检测到 {{ capabilityCount }}/6 类外部工具；缺少依赖的功能会给出明确提示</p></div><button aria-label="关闭" title="关闭" @click="advancedVisible = false"><i class="codicon codicon-close" /></button></div>

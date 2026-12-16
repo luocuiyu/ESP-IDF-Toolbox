@@ -218,20 +218,20 @@ onMounted(() => {
 
 <style scoped>
 .component-registry {
-  --registry-canvas: #f5f4ee;
-  --registry-surface: #fbfaf6;
-  --registry-subtle: #efeee8;
-  --registry-active: #e5f1ef;
-  --registry-ink: #27363a;
-  --registry-ink-strong: #17272c;
-  --registry-muted: #4f6267;
-  --registry-rule: #d7d9d3;
-  --registry-rule-strong: #bdc7c5;
-  --registry-teal: #087d79;
-  --registry-teal-dark: #075d5b;
-  --registry-teal-soft: #d8ece9;
-  --registry-amber: #9a5b13;
-  --registry-amber-soft: #f6ead7;
+  --registry-canvas: var(--canvas);
+  --registry-surface: var(--surface);
+  --registry-subtle: var(--surface-subtle);
+  --registry-active: var(--surface-active);
+  --registry-ink: var(--ink);
+  --registry-ink-strong: var(--ink-strong);
+  --registry-muted: var(--muted);
+  --registry-rule: var(--rule);
+  --registry-rule-strong: var(--rule-strong);
+  --registry-teal: var(--teal);
+  --registry-teal-dark: var(--teal-dark);
+  --registry-teal-soft: var(--teal-soft);
+  --registry-amber: var(--amber);
+  --registry-amber-soft: var(--amber-soft);
   display: grid;
   grid-template-rows: auto auto minmax(0, 1fr);
   width: 100%;
@@ -241,7 +241,7 @@ onMounted(() => {
   container-type: inline-size;
   overflow: hidden;
   border: 1px solid var(--registry-rule-strong);
-  border-radius: 7px;
+  border-radius: 14px;
   background: var(--registry-canvas);
   color: var(--registry-ink);
   font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;

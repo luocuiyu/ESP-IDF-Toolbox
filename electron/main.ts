@@ -1,6 +1,8 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Notification, shell, type IpcMainInvokeEvent } from "electron";
 import electronUpdater, { type ProgressInfo, type UpdateInfo } from "electron-updater";
-import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { promisify } from "node:util";
+import { parseHexBytes } from "./serial-utils.js";
+import { execFile, spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -15,7 +17,7 @@ if (process.env.IDF_TOOLBOX_SOFTWARE_RENDERING === "1") app.disableHardwareAccel
 let mainWindow: BrowserWindow | null = null;
 let runningTask: ChildProcessWithoutNullStreams | null = null;
 let runningTaskAction = "";
-type MonitorSession = { port: SerialPort; baud: number; wanted: boolean; reconnectTimer: NodeJS.Timeout | null };
+type MonitorSession = { port: SerialPort; opening?: Promise<boolean>; baud: number; wanted: boolean; reconnectTimer: NodeJS.Timeout | null };
 const monitorSessions = new Map<string, MonitorSession>();
 const manualUpdateUrl = "https://github.com/luocuiyu/ESP-IDF-Toolbox/releases/latest";
 const { autoUpdater } = electronUpdater;
@@ -381,7 +383,7 @@ function readIdfVersion(idfPath: string, versionHint = ""): string {
 const validatedPythonEnvironments = new Set<string>();
 
 function pythonSupportsIdf(pythonPath: string, idfPath: string, compatibleVersion = "") {
-  const cacheKey = `${normalizedFsKey(pythonPath)}\0${normalizedFsKey(idfPath)}`;
+  const cacheKey = `${normalizedFsKey(pythonPath)}\0${normalizedFsKey(idfPath)}\0${compatibleVersion}`;
   if (validatedPythonEnvironments.has(cacheKey)) return true;
   const result = spawnSync(pythonPath, [path.join(idfPath, "tools", "idf.py"), "--version"], {
     cwd: idfPath,
@@ -410,8 +412,9 @@ function findPython(toolsPath: string, version: string, idfPath: string): string
     .filter((entry) => existsSync(entry.pythonPath));
   const compatibleVersion = version.match(/\d+\.\d+/)?.[0] || "";
   if (compatibleVersion) {
-    const exact = allCandidates.find((entry) => entry.name.toLowerCase().startsWith(`idf${compatibleVersion}_py`) && pythonSupportsIdf(entry.pythonPath, idfPath, compatibleVersion));
-    if (exact) return exact.pythonPath;
+    // Probe a matching virtual environment first, but never start the same Python twice.
+    const rank = (name: string) => Number(name.toLowerCase().startsWith(`idf${compatibleVersion}_py`));
+    allCandidates.sort((a, b) => rank(b.name) - rank(a.name));
   }
   for (const candidate of allCandidates) {
     if (pythonSupportsIdf(candidate.pythonPath, idfPath, compatibleVersion)) return candidate.pythonPath;
@@ -660,8 +663,8 @@ function runTrackedCommand(executable: string, args: string[], cwd: string, env:
     const child = spawn(executable, args, { cwd, env, windowsHide: true });
     runningTask = child;
     runningTaskAction = action;
-    child.stdout.on("data", (data) => send("task:output", { stream: "stdout", text: data.toString() }));
-    child.stderr.on("data", (data) => send("task:output", { stream: "stderr", text: data.toString() }));
+    child.stdout.setEncoding("utf8").on("data", (text) => send("task:output", { stream: "stdout", text }));
+    child.stderr.setEncoding("utf8").on("data", (text) => send("task:output", { stream: "stderr", text }));
     child.once("error", (error) => {
       if (spawnFinished) return;
       spawnFinished = true;
@@ -1188,7 +1191,6 @@ function runIdfTask(request: TaskRequest) {
   if (!setup.valid) throw new Error(`ESP-IDF 环境不完整：${setup.missing.join("、")}`);
   if (!validateProject(request.projectPath)) throw new Error("所选目录不是标准 ESP-IDF 工程");
   const env = buildEnvironment(setup);
-  const capabilities = getCapabilities(setup, request.target || "esp32");
   const idfPy = path.join(setup.idfPath, "tools", "idf.py");
   const baseArgs = [idfPy, "-C", request.projectPath];
   if (request.buildDir) baseArgs.push("-B", request.buildDir);
@@ -1201,8 +1203,8 @@ function runIdfTask(request: TaskRequest) {
     steps.push(idfStep("set-target", requestedTarget));
   }
   if (["build", "fullclean", "reconfigure", "save-defconfig", "size", "size-components", "size-files", "app", "bootloader", "partition-table", "diag", "openocd", "qemu"].includes(request.action)) {
-    if (request.action === "openocd" && !capabilities.openocd) throw new Error("缺少 OpenOCD，请先安装 ESP-IDF OpenOCD 工具");
-    if (request.action === "qemu" && !capabilities.qemuXtensa && !capabilities.qemuRiscv) throw new Error("缺少 Espressif QEMU，可在高级工具中安装后再试");
+    if (request.action === "openocd" && !findExecutable(env, ["openocd"])) throw new Error("缺少 OpenOCD，请先安装 ESP-IDF OpenOCD 工具");
+    if (request.action === "qemu" && !findExecutable(env, ["qemu-system-xtensa", "qemu-system-riscv32"])) throw new Error("缺少 Espressif QEMU，可在高级工具中安装后再试");
     steps.push(idfStep(request.action));
   }
   if (request.action === "set-target") steps.push(idfStep("set-target", request.target || "esp32"));
@@ -1218,16 +1220,17 @@ function runIdfTask(request: TaskRequest) {
     } else if (method === "DFU") {
       const dfuTarget = (request.target || currentTarget || "").toLowerCase();
       if (!["esp32s2", "esp32s3", "esp32p4"].includes(dfuTarget)) throw new Error("DFU 烧录只适用于 ESP32-S2、ESP32-S3 或 ESP32-P4");
-      if (!capabilities.dfuUtil) throw new Error("缺少 dfu-util，请先安装 ESP-IDF DFU 工具");
+      if (!findExecutable(env, ["dfu-util"])) throw new Error("缺少 dfu-util，请先安装 ESP-IDF DFU 工具");
       steps.push(idfStep("dfu-flash"));
     } else {
-      if (!capabilities.openocd) throw new Error("缺少 OpenOCD，无法通过 JTAG 烧录");
+      const openocd = findExecutable(env, ["openocd"]);
+      if (!openocd) throw new Error("缺少 OpenOCD，无法通过 JTAG 烧录");
       if (!/^[0-9A-F]{2}(?::[0-9A-F]{2}){5}$/i.test(request.jtagSerial || "")) throw new Error("JTAG 烧录需要先选择具体的 USB-JTAG 设备");
       const buildDir = profileBuildDir(request.projectPath, request.buildDir);
       const config = resolveOpenOcdConfig(request.openOcdConfig || `board/${request.target || currentTarget || "esp32"}-builtin.cfg`, request.projectPath, env);
       steps.push(idfStep("build"));
       steps.push({
-        executable: capabilities.openocd,
+        executable: openocd,
         args: ["-c", `adapter serial ${request.jtagSerial}`, "-f", config, "-c", `program_esp_bins \"${buildDir.replace(/\\/g, "/")}\" flasher_args.json verify reset exit`]
       });
     }
@@ -1260,8 +1263,8 @@ function runIdfTask(request: TaskRequest) {
     let stepFinished = false;
     runningTask = child;
     runningTaskAction = request.action;
-    child.stdout.on("data", (data) => send("task:output", { stream: "stdout", text: data.toString() }));
-    child.stderr.on("data", (data) => send("task:output", { stream: "stderr", text: data.toString() }));
+    child.stdout.setEncoding("utf8").on("data", (text) => send("task:output", { stream: "stdout", text }));
+    child.stderr.setEncoding("utf8").on("data", (text) => send("task:output", { stream: "stderr", text }));
     child.once("error", (error) => {
       if (stepFinished) return;
       stepFinished = true;
@@ -1292,49 +1295,72 @@ async function closeMonitor(portPath?: string) {
   }));
 }
 
-function scheduleReconnect(portPath: string) {
-  const session = monitorSessions.get(portPath);
-  if (!session?.wanted || session.reconnectTimer) return;
+function scheduleReconnect(portPath: string, session: MonitorSession) {
+  if (monitorSessions.get(portPath) !== session || !session.wanted || session.reconnectTimer) return;
   send("serial:data", { type: "status", port: portPath, message: "串口已断开，2 秒后尝试重连…" });
   session.reconnectTimer = setTimeout(() => {
-    const current = monitorSessions.get(portPath);
-    if (!current) return;
-    current.reconnectTimer = null;
-    if (current.wanted) void openMonitor(portPath, current.baud);
+    session.reconnectTimer = null;
+    if (session.wanted && monitorSessions.get(portPath) === session) {
+      void openMonitor(portPath, session.baud, true).catch((error) => {
+        send("serial:data", { type: "error", port: portPath, message: error.message });
+      });
+    }
   }, 2000);
 }
 
-async function openMonitor(portPath: string, baud: number) {
+async function openMonitor(portPath: string, baud: number, reconnect = false): Promise<boolean> {
   const existing = monitorSessions.get(portPath);
+  if (existing?.opening) return existing.opening;
   if (existing?.port.isOpen) return true;
-  if (existing?.reconnectTimer) clearTimeout(existing.reconnectTimer);
   const port = new SerialPort({ path: portPath, baudRate: baud, autoOpen: false });
+  if (existing?.reconnectTimer) clearTimeout(existing.reconnectTimer);
   const session: MonitorSession = { port, baud, wanted: true, reconnectTimer: null };
   monitorSessions.set(portPath, session);
-  port.on("data", (data: Buffer) => send("serial:data", { type: "data", port: portPath, data: data.toString("utf8") }));
-  port.on("error", (error) => send("serial:data", { type: "error", port: portPath, message: error.message }));
-  port.on("close", () => scheduleReconnect(portPath));
-  try {
-    await new Promise<void>((resolve, reject) => {
-      port.open((error) => {
-        if (error) reject(error);
-        else resolve();
-      });
-    });
-  } catch (error) {
-    monitorSessions.delete(portPath);
+  const isCurrent = () => session.wanted && monitorSessions.get(portPath) === session;
+  port.setEncoding("utf8").on("data", (data) => {
+    if (isCurrent()) send("serial:data", { type: "data", port: portPath, data });
+  });
+  port.on("error", (error) => {
+    if (isCurrent()) send("serial:data", { type: "error", port: portPath, message: error.message });
+  });
+  port.on("close", () => scheduleReconnect(portPath, session));
+  session.opening = new Promise<void>((resolve, reject) => {
+    port.open(error => error ? reject(error) : resolve());
+  }).then(() => {
+    if (!isCurrent()) {
+      if (port.isOpen) port.close();
+      throw new Error("串口连接已取消");
+    }
+    send("serial:data", { type: "status", port: portPath, message: `已连接 ${portPath} @ ${baud}` });
+    return true;
+  }).catch(error => {
+    if (isCurrent()) {
+      if (reconnect || existing) scheduleReconnect(portPath, session);
+      else monitorSessions.delete(portPath);
+    }
     throw error;
-  }
-  send("serial:data", { type: "status", port: portPath, message: `已连接 ${portPath} @ ${baud}` });
-  return true;
+  }).finally(() => { session.opening = undefined; });
+  return session.opening;
 }
 
-function listBuiltinJtagDevices(): JtagDevice[] {
+const execFileAsync = promisify(execFile);
+async function enumerateDevices(group: "USB" | "Ports") {
+  const args = ["/enum-devices", "/connected", "/class", group];
+  if (group === "USB") args.push("/properties");
+  try {
+    const result = await execFileAsync("pnputil.exe", [...args, "/format", "xml"], {
+      encoding: "utf8", windowsHide: true, timeout: 20000, maxBuffer: 8 * 1024 * 1024
+    });
+    return result.stdout;
+  } catch (error) {
+    diagnosticLog(`pnputil ${group} failed: ${(error as NodeJS.ErrnoException).code}`);
+    return "";
+  }
+}
+
+async function listBuiltinJtagDevices(): Promise<JtagDevice[]> {
   if (process.platform !== "win32") return [];
-  const result = spawnSync("pnputil.exe", ["/enum-devices", "/connected", "/class", "USB", "/properties", "/format", "xml"], { encoding: "utf8", windowsHide: true, timeout: 20000 });
-  const output = `${result.stdout || ""}\n${result.stderr || ""}`;
-  const portResult = spawnSync("pnputil.exe", ["/enum-devices", "/connected", "/class", "Ports", "/format", "xml"], { encoding: "utf8", windowsHide: true, timeout: 15000 });
-  const portOutput = `${portResult.stdout || ""}\n${portResult.stderr || ""}`;
+  const [output, portOutput] = await Promise.all([enumerateDevices("USB"), enumerateDevices("Ports")]);
   const interfaceToSerial = new Map<string, string>();
   const serials: string[] = [];
   for (const match of output.matchAll(/<Device\s+InstanceId="USB\\VID_303A&amp;PID_1001\\([0-9A-F]{2}(?::[0-9A-F]{2}){5})">([\s\S]*?)<\/Device>/gi)) {
@@ -1645,7 +1671,7 @@ function registerIpc() {
     const session = monitorSessions.get(portPath);
     if (!session?.port.isOpen) throw new Error("串口尚未连接");
     const payload = mode === "hex"
-      ? Buffer.from(data.trim().split(/\s+/).filter(Boolean).map((value) => Number.parseInt(value, 16)))
+      ? parseHexBytes(data)
       : Buffer.from(data, "utf8");
     await new Promise<void>((resolve, reject) => session.port.write(payload, (error) => error ? reject(error) : resolve()));
     return true;
@@ -1664,7 +1690,7 @@ async function createWindow() {
     height: 880,
     minWidth: 900,
     minHeight: 650,
-    backgroundColor: "#f5f4ee",
+    backgroundColor: "#f4f7fa",
     webPreferences: {
       preload: path.join(currentDir, "preload.cjs"),
       contextIsolation: true,
