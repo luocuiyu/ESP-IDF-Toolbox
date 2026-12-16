@@ -10,18 +10,19 @@
   ![Windows](https://img.shields.io/badge/Windows-10%20%7C%2011-0078D4?style=flat-square&logo=windows)
   ![Electron](https://img.shields.io/badge/Electron-43-47848F?style=flat-square&logo=electron)
 
-  [下载最新版](https://github.com/luocuiyu/ESP-IDF-Toolbox/releases/latest) · [查看 v0.9.2](https://github.com/luocuiyu/ESP-IDF-Toolbox/releases/tag/v0.9.2) · [提交问题](https://github.com/luocuiyu/ESP-IDF-Toolbox/issues)
+  [下载最新版](https://github.com/luocuiyu/ESP-IDF-Toolbox/releases/latest) · [查看 v0.10.0](https://github.com/luocuiyu/ESP-IDF-Toolbox/releases/tag/v0.10.0) · [提交问题](https://github.com/luocuiyu/ESP-IDF-Toolbox/issues)
 </div>
 
 > [!IMPORTANT]
 > 本项目是独立社区工具，不是 Espressif 官方产品，也不代表 Espressif Systems。ESP-IDF、相关工具及部分 Webview 界面的版权归各自权利人所有。
 
-## 工作台使用说明（源码版）
+## v0.10.0 工作台与串口更新
 
 - 按 `Ctrl+O` 打开工程，按 `Ctrl+Shift+B` 构建。右侧可以切换烧录方式、端口、波特率和目标芯片，工具栏右侧单独放置清理和擦除操作。
 - 多个串口可用时，请明确选择烧录和监视端口。原端口消失时，本次刷新不会把任务直接转给另一块开发板。设备断开后，已启动的监视会每两秒重试，手动停止可取消重连。
 - 日志每页最多显示 800 行。上翻可暂停跟随，点击“回到最新”恢复。点击右上角的放大图标专注查看日志，按 `Esc` 还原布局。
 - 任务和串口可以分别筛选。保存会导出当前日志所有匹配行，清除筛选即可导出完整记录。历史保留在本次会话的内存中，长时间采集时建议定期保存并清空。
+- JTAG 设备改为异步扫描，构建时减少重复的环境加载。串口分段传输中文时保留完整字符，HEX 发送前会校验每个字节。
 
 ## v0.9.2 重点更新
 
